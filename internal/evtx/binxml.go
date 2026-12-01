@@ -1,6 +1,9 @@
 package evtx
 
-import "fmt"
+import (
+	"fmt"
+	"unicode/utf16"
+)
 
 type Node interface{ isNode() }
 
@@ -24,7 +27,7 @@ type CDATA struct{ Value string }
 
 type CharRef struct{ Value uint16 }
 
-type EntityRef struct{ Value string }
+type EntityRef struct{ Name string }
 
 type PI struct{ Target, Data string }
 
@@ -116,10 +119,9 @@ func (r *reader) need(n int) {
 		fail("unexpected end of BinXML at chunk offset %d", r.pos)
 	}
 }
-
-func (r *reader) u8() byte  { r.need(1); v := r.b[r.pos]; r.pos++; return v }
-func (r *reader) u16() byte { r.need(2); v := le16(r.b, r.pos); r.pos += 2; return v }
-func (r *reader) u32() byte { r.need(4); v := le32(r.b, r.pos); r.pos += 4; return v }
+func (r *reader) u8() byte    { r.need(1); v := r.b[r.pos]; r.pos++; return v }
+func (r *reader) u16() uint16 { r.need(2); v := le16(r.b, r.pos); r.pos += 2; return v }
+func (r *reader) u32() uint32 { r.need(4); v := le32(r.b, r.pos); r.pos += 4; return v }
 
 func (r *reader) utf16() string {
 	n := int(r.u16())
@@ -151,7 +153,6 @@ func (c *chunk) nameAt(off uint32) string {
 	if o+nameHeaderSize+2*n > len(c.data) {
 		fail("name at offset %d runs past the chunk", off)
 	}
-
 	s := decodeUTF16(c.data[o+nameHeaderSize : o+nameHeaderSize+2*n])
 	c.names[off] = s
 	return s
@@ -193,14 +194,14 @@ func (r *reader) parseContent() []Node {
 func (r *reader) parseValueToken() Node {
 	tok := r.u8()
 	switch tok {
-	case tokValue | tokHasMoreFlag:
+	case tokValue, tokValue | tokHasMoreFlag:
 		typ := r.u8()
 		if typ == typeString {
 			return &Text{Value: r.utf16()}
 		}
 		size := fixedSize(typ)
 		if size == 0 {
-			fail("unsupported value type 0x%02 in value token", typ)
+			fail("unsupported value type 0x%02x in value token", typ)
 		}
 		r.need(size)
 		v := r.c.decodeValue(typ, r.pos, size, r.depth)
@@ -219,4 +220,177 @@ func (r *reader) parseValueToken() Node {
 	}
 	fail("unexpected BinXML token 0x%02x at chunk offset %d", tok, r.pos-1)
 	return nil
+}
+
+func isAttrValueToken(tok byte) bool {
+	switch tok {
+	case tokValue, tokValue | tokHasMoreFlag, tokNormalSubst, tokOptionalSubst,
+		tokCharRef, tokCharRef | tokHasMoreFlag, tokEntityRef, tokEntityRef | tokHasMoreFlag:
+		return true
+	}
+	return false
+}
+
+func (r *reader) parseElement() *Element {
+	tok := r.u8()
+	el := &Element{dep: -1}
+	if r.hasDep {
+		if d := r.u16(); d != noDependency {
+			el.dep = int(d)
+		}
+	}
+	r.u32()
+	el.Name = r.name()
+	if tok&tokHasMoreFlag != 0 {
+		r.u32()
+	}
+
+	for r.pos < r.end && (r.b[r.pos] == tokAttribute || r.b[r.pos] == tokAttribute|tokHasMoreFlag) {
+		r.pos++
+		a := Attr{Name: r.name()}
+		for r.pos < r.end && isAttrValueToken(r.b[r.pos]) {
+			a.Value = append(a.Value, r.parseValueToken())
+		}
+		el.Attrs = append(el.Attrs, a)
+	}
+
+	switch t := r.u8(); t {
+	case tokCloseStart:
+		el.Children = r.parseContent()
+	case tokCloseEmpty:
+	default:
+		fail("expected end of element start for <%s>, got token 0x%02x", el.Name, t)
+	}
+	return el
+}
+
+func (r *reader) parseTemplateInstance() []Node {
+	r.u8()
+	r.u8()
+	r.u32()
+	defOff := r.u32()
+
+	if int(defOff) == r.pos {
+		r.need(templateHeaderSize)
+		size := int(le32(r.b, r.pos+20))
+		r.pos += templateHeaderSize
+		r.need(size)
+		r.pos += size
+	}
+	tmpl := r.c.template(defOff, r.depth)
+
+	count := int(r.u32())
+	if count > 0xffff {
+		fail("implausible substitution count %d", count)
+	}
+	type desc struct {
+		size int
+		typ  byte
+	}
+	descs := make([]desc, count)
+	for i := range descs {
+		descs[i].size = int(r.u16())
+		descs[i].typ = r.u8()
+		r.u8()
+	}
+	values := make([]Value, count)
+	for i, d := range descs {
+		r.need(d.size)
+		values[i] = r.c.decodeValue(d.typ, r.pos, d.size, r.depth)
+		r.pos += d.size
+	}
+	return resolve(tmpl, values, true)
+}
+
+func (c *chunk) template(defOff uint32, depth int) []Node {
+	if t, ok := c.templates[defOff]; ok {
+		return t
+	}
+	if c.building[defOff] {
+		fail("template at offset %d refers to itself", defOff)
+	}
+	c.building[defOff] = true
+	defer delete(c.building, defOff)
+
+	o := int(defOff)
+	if o+templateHeaderSize > len(c.data) {
+		fail("template offset %d is outside the chunk", defOff)
+	}
+	size := int(le32(c.data, o+20))
+	start := o + templateHeaderSize
+	if start+size > len(c.data) {
+		fail("template at offset %d runs past the chunk", defOff)
+	}
+	nodes := c.parseStream(start, start+size, true, depth+1)
+	c.templates[defOff] = nodes
+	return nodes
+}
+
+func resolve(nodes []Node, values []Value, top bool) []Node {
+	var out []Node
+	for _, n := range nodes {
+		switch x := n.(type) {
+		case *Element:
+			if !top && x.dep >= 0 && x.dep < len(values) && values[x.dep].Type == typeNull {
+				continue
+			}
+			out = append(out, resolveElement(x, values)...)
+		case *substitution:
+			if x.id >= len(values) {
+				continue
+			}
+			v := values[x.id]
+			switch {
+			case v.Type == typeBinXML:
+				out = append(out, v.frag...)
+			case v.Type == typeNull:
+			case x.optional && v.IsEmpty():
+			default:
+				out = append(out, &ValueNode{Value: v})
+			}
+		default:
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func resolveElement(t *Element, values []Value) []Node {
+	el := &Element{Name: t.Name, dep: -1}
+	for _, a := range t.Attrs {
+		v := resolve(a.Value, values, false)
+		if len(v) == 0 {
+			continue
+		}
+		el.Attrs = append(el.Attrs, Attr{Name: a.Name, Value: v})
+	}
+	el.Children = resolve(t.Children, values, false)
+
+	for i, c := range el.Children {
+		vn, ok := c.(*ValueNode)
+		if !ok || !vn.Value.IsArray() {
+			continue
+		}
+		var copies []Node
+		for _, item := range vn.Value.items {
+			cp := *el
+			cp.Children = append([]Node(nil), el.Children...)
+			cp.Children[i] = &ValueNode{Value: item}
+			copies = append(copies, &cp)
+		}
+		return copies
+	}
+	return []Node{el}
+}
+
+func decodeUTF16(b []byte) string {
+	u := make([]uint16, len(b)/2)
+	for i := range u {
+		u[i] = le16(b, i*2)
+	}
+
+	for len(u) > 0 && u[len(u)-1] == 0 {
+		u = u[:len(u)-1]
+	}
+	return string(utf16.Decode(u))
 }
